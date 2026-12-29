@@ -78,64 +78,53 @@ var XPR = (function () {
   function len(n) { var a = []; do { var b = n % 128; n = Math.floor(n / 128); a.push(n ? b | 128 : b); } while (n); return a; }
   function str(s) { var b = te.encode(s); return [b.length >> 8, b.length & 255].concat(Array.from(b)); }
   function pkt(h, body) { return new Uint8Array([h].concat(len(body.length), body)); }
-  // 一個轉送站的連線：on.up()、on.msg(topic, obj)、on.down()；斷線會自己重連
+  // 一個轉送站的連線：斷了自己重連。kick() 立刻換一條新的，不等舊的關完（換網路時舊連線常常卡很久）
   function Link(url, sub, on) {
-    var L = { url: url, up: false }, ws = null, buf = new Uint8Array(0), dead = false, wait = 1000, timer = 0, last = 0;
+    var L = { url: url, up: false, h: 0, tx: 0, t0: 0 }, ws = null, buf, dead = false, wait = 500, timer = 0, guard = 0, last = 0;
     function open() {
-      if (dead) return; var me; try { me = ws = new WebSocket(url, 'mqtt'); } catch (e) { return; }
+      if (dead) return; clearTimeout(timer); var me; try { me = ws = new WebSocket(url, 'mqtt'); } catch (e) { return; }
       me.binaryType = 'arraybuffer'; buf = new Uint8Array(0);
-      var guard = setTimeout(function () { if (!L.up && me === ws) me.close(); }, 10000);
-      me.onopen = function () { me.send(pkt(0x10, str('MQTT').concat([4, 2, 0, 30], str('xp' + Math.random().toString(36).slice(2, 14))))); };
+      guard = setTimeout(function () { if (me === ws && !L.up) L.kick(); }, 8000);
+      me.onopen = function () { me.send(pkt(0x10, str('MQTT').concat([4, 2, 0, 30], str('xp' + Math.random().toString(36).slice(2, 14) + Math.random().toString(36).slice(2, 8))))); };
       me.onmessage = function (e) {
+        if (me !== ws) return;
         last = Date.now(); var n = new Uint8Array(e.data), b = new Uint8Array(buf.length + n.length); b.set(buf); b.set(n, buf.length); buf = b;
         for (;;) {
           var i = 1, m = 1, l = 0, d; if (buf.length < 2) return;
           do { if (i >= buf.length) return; d = buf[i++]; l += (d & 127) * m; m *= 128; } while (d & 128 && i < 5);
           if (buf.length < i + l) return; var h = buf[0], p = buf.slice(i, i + l); buf = buf.slice(i + l);
-          if (h >> 4 === 2) { if (p[1] !== 0) { me.close(); return; } me.send(pkt(0x82, [0, 1].concat(str(sub), [0]))); }
-          else if (h >> 4 === 9) { if (p[2] > 2) { me.close(); return; } clearTimeout(guard); L.up = true; wait = 1000; on.up && on.up(L); }
-          else if (h >> 4 === 3) { var tl = p[0] << 8 | p[1], o = null; try { o = JSON.parse(td.decode(p.slice(2 + tl + (h & 6 ? 2 : 0)))); } catch (x) {} if (o && typeof o === 'object') on.msg(td.decode(p.slice(2, 2 + tl)), o, L); }
+          if (h >> 4 === 2) { if (p[1] !== 0) { L.kick(); return; } me.send(pkt(0x82, [0, 1].concat(str(sub), [0]))); }
+          else if (h >> 4 === 9) { if (p[2] > 2) { L.kick(); return; } clearTimeout(guard); L.up = true; L.t0 = Date.now(); on.state && on.state(L); }
+          else if (h >> 4 === 3) { var tl = p[0] << 8 | p[1], o = null; try { o = JSON.parse(td.decode(p.slice(2 + tl + (h & 6 ? 2 : 0)))); } catch (x) {} if (o && typeof o === 'object') on.msg(o, L); }
         }
       };
-      me.onclose = function () { clearTimeout(guard); if (me !== ws) return; var was = L.up; L.up = false; if (was) on.down && on.down(L); if (!dead) { timer = setTimeout(open, wait); wait = Math.min(15000, wait * 2); } };
+      me.onclose = function () { if (me === ws) L.kick(); };
       me.onerror = function () {};
     }
-    var ping = setInterval(function () { if (!L.up) return; if (Date.now() - last > 45000) { ws.close(); return; } try { ws.send(new Uint8Array([0xC0, 0])); } catch (e) {} }, 15000);
-    L.pub = function (t, o) { if (L.up && ws.readyState === 1) ws.send(pkt(0x30, str(t).concat(Array.from(te.encode(JSON.stringify(o)))))); };
-    L.stop = function () { dead = true; L.up = false; clearTimeout(timer); clearInterval(ping); try { ws && ws.close(); } catch (e) {} };
+    L.kick = function (now) {
+      if (dead) return; clearTimeout(guard); clearTimeout(timer); var o = ws, was = L.up; ws = null; L.up = false; if (o) try { o.close(); } catch (e) {}
+      if (was && Date.now() - L.t0 > 10000 || now) wait = 500; timer = setTimeout(open, now ? 0 : wait); wait = Math.min(8000, wait * 2); if (was && on.state) on.state(L);
+    };
+    var ping = setInterval(function () { if (!L.up) return; if (Date.now() - last > 6500) { L.kick(); return; } try { ws.send(new Uint8Array([0xC0, 0])); } catch (e) {} }, 2500);
+    L.pub = function (t, o) { if (!L.up || ws.readyState !== 1 || ws.bufferedAmount > 4000) return; L.tx = Date.now(); ws.send(pkt(0x30, str(t).concat(Array.from(te.encode(JSON.stringify(o)))))); };
+    L.stop = function () { dead = true; L.up = false; clearTimeout(timer); clearTimeout(guard); clearInterval(ping); try { ws && ws.close(); } catch (e) {} };
     open(); return L;
   }
-  function conn(L, topic, wrap) { // 做成跟 PeerJS 連線一樣的樣子
-    var ev = {}, c = { relay: true, open: true, seen: Date.now(), on: function (n, f) { (ev[n] = ev[n] || []).push(f); return c; }, fire: function (n, v) { (ev[n] || []).forEach(function (f) { f(v); }); },
-      send: function (m) { L.pub(topic, wrap ? { f: wrap, m: m } : m); },
-      close: function () { if (!c.open) return; c.open = false; c.fire('close'); } };
-    return c;
-  }
-  var ROOT = 'xitaparty1/';
+  var ROOT = 'xitaparty2/';
   return {
-    // 主機：每個轉送站都開著，手機從哪一站來就從哪一站回
-    host: function (urls, code, accept, onState) {
-      var cs = {}, Ls = urls.map(function (u) { return Link(u, ROOT + code + '/h', {
-        up: onState, down: onState,
-        msg: function (t, o, L) { var f = String(o.f || ''); if (!/^[a-z0-9]{6,40}$/.test(f)) return; var m = o.m; if (!m || typeof m !== 'object') return;
-          var k = f + '@' + L.url, c = cs[k];
-          if (m.t === 'ask') { L.pub(ROOT + code + '/p/' + f, { t: 'here' }); return; }
-          if (!c || !c.open) { if (m.t !== 'hi') return; if (Object.keys(cs).length > 60) return; c = cs[k] = conn(L, ROOT + code + '/p/' + f); accept(c); }
-          c.seen = Date.now(); c.fire('data', m); } }); });
-      var iv = setInterval(function () { Object.keys(cs).forEach(function (k) { var c = cs[k]; if (!c.open) delete cs[k]; else if (Date.now() - c.seen > 20000) { c.close(); delete cs[k]; } else c.send({ t: 'live' }); }); }, 2000);
-      return { up: function () { return Ls.some(function (L) { return L.up; }); }, stop: function () { clearInterval(iv); Ls.forEach(function (L) { L.stop(); }); } };
+    // 主機：兩個轉送站都開著。rx(訊息, 路)，路.send() 回給那支手機
+    host: function (urls, code, rx, onState) {
+      var ps = {}, Ls = urls.map(function (u) { return Link(u, ROOT + code + '/h', { state: onState, msg: function (o, L) {
+        var f = String(o.f || ''), m = o.m; if (!/^[a-z0-9]{6,40}$/.test(f) || !m || typeof m !== 'object') return;
+        var k = f + L.url; if (!ps[k]) { if (Object.keys(ps).length > 200) ps = {}; ps[k] = { relay: true, t: 0, l: 0, send: function (x) { L.pub(ROOT + code + '/p/' + f, x); } }; }
+        rx(m, ps[k]); } }); });
+      return { up: function () { return Ls.some(function (L) { return L.up; }); }, stop: function () { Ls.forEach(function (L) { L.stop(); }); } };
     },
-    // 手機：哪一站先問到大螢幕就用哪一站
-    join: function (urls, code, onConn, onState) {
-      var id = (Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2)).slice(0, 16), c = null, done = false, Ls;
-      Ls = urls.map(function (u) { return Link(u, ROOT + code + '/p/' + id, {
-        up: function (L) { onState && onState(); if (!c) ask(L); }, down: function (L) { if (c && c.L === L) c.close(); },
-        msg: function (t, o, L) {
-          if (o.t === 'here') { if (c || done) return; c = conn(L, ROOT + code + '/h', id); c.L = L; Ls.forEach(function (x) { if (x !== L) x.stop(); }); onConn(c); return; }
-          if (c && c.L === L && c.open) { c.seen = Date.now(); if (o.t !== 'live') c.fire('data', o); } } }); });
-      function ask(L) { L.pub(ROOT + code + '/h', { f: id, m: { t: 'ask' } }); }
-      var iv = setInterval(function () { if (!c) Ls.forEach(function (L) { if (L.up) ask(L); }); else if (c.open && Date.now() - c.seen > 9000) c.close(); }, 1000);
-      return { up: function () { return Ls.some(function (L) { return L.up; }); }, stop: function () { done = true; clearInterval(iv); if (c) c.open = false; Ls.forEach(function (L) { L.stop(); }); } };
+    // 手機：兩個轉送站都開著
+    join: function (urls, code, rx) {
+      var id = (Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2)).slice(0, 16);
+      var Ls = urls.map(function (u) { var L = Link(u, ROOT + code + '/p/' + id, { msg: function (o) { L.h = Date.now(); rx(o, L); } }); L.send = function (m) { L.pub(ROOT + code + '/h', { f: id, m: m }); }; return L; });
+      return { links: Ls, up: function () { return Ls.some(function (L) { return L.up; }); }, stop: function () { Ls.forEach(function (L) { L.stop(); }); } };
     }
   };
 })();
@@ -181,7 +170,7 @@ function xpAvatar(n,mood,digitSvg){
 <script>
 (function(){'use strict';
 var PEER_OPTS={},RELAYS=["wss://broker.emqx.io:8084/mqtt","wss://broker.hivemq.com:8884/mqtt"],DEMO=false,PREFIX='xitaparty-',$=function(i){return document.getElementById(i)};
-var code='',peer=null,conn=null,relay=null,joined=false,num=1,style='motion',view={icon:'happy',text:'準備好了嗎？'},mood='';
+var code='',joined=false,num=1,style='motion',view={icon:'happy',text:'準備好了嗎？'},mood='';
 var S={x:0,y:0,p:0,c:0,b:0,g:[]},lastSent='',lastT=0,lastB=0,motionOK=false,asked=false;
 var UA=navigator.userAgent,iPad=/iPad/.test(UA)||(/Macintosh/.test(UA)&&navigator.maxTouchPoints>1),iOS=iPad||/iPhone|iPod/.test(UA);
 var tablet=iPad||(/Android/.test(UA)&&!/Mobile/.test(UA))||(Math.min(screen.width,screen.height)>=700&&navigator.maxTouchPoints>1);
@@ -202,30 +191,38 @@ $('go').onclick=function(){
  p.then(function(r){asked=true;deny=r!=='granted';if(!deny)addEventListener('devicemotion',motion);if(DEMO)start({n:1});else connect()});
 };
 var deny=false;var wl=null;function lock(){try{navigator.wakeLock&&navigator.wakeLock.request('screen').then(function(w){wl=w},function(){})}catch(e){}}
-document.addEventListener('visibilitychange',function(){if(!document.hidden&&joined){lock();if(!conn||!conn.open)connect()}});
-/* ---- 連線 ---- */
-var tries=0,timer=0;
-function fail(t){clearTimeout(timer);if(joined){net(false);if(tries++<40)timer=setTimeout(connect,Math.min(6000,800*tries));else{joined=false;show('join');$('go').disabled=false;tip('斷線了，請再掃一次 QR code')}}else{$('go').disabled=false;tip(t);$('join').classList.remove('auto');drop()}}
-function net(ok){$('net').className='chip'+(ok?'':' bad');$('net').lastChild.textContent=ok?'連線中':'重新連線…'}
-function drop(){if(peer){var o=peer;peer=null;o.destroy()}if(relay){var q=relay;relay=null;q.stop()}conn=null}
-// 同時試兩條路：直接連到大螢幕（最快）；3 秒內連不上就走轉送，之後直接連線通了再換回去
-function connect(){
- clearTimeout(timer);drop();var spare=null,direct=true,missing=false,t0=Date.now(),R;
- function use(c){var old=conn;conn=c;clearTimeout(timer);tries=0;if(old&&old!==c&&old.relay&&relay===R&&!c.relay){relay=null;R.stop()}c.send({t:'hi',k:KEY,c:S.c});
-  c.on('data',function(m){if(c===conn)got(m)});c.on('close',function(){if(c===conn){conn=null;fail('斷線了，請再按一次')}})}
- function relayNow(){if(spare&&!conn&&relay===R&&spare.open)use(spare)}
- timer=setTimeout(function(){if(me!==peer||conn&&conn.open)return;fail(missing?'找不到這個配對碼，請看大螢幕再試一次':R&&R.up()?'大螢幕沒回應，請把大螢幕重新整理，再掃一次':'連不上遊戲伺服器，換個網路再試試')},14000);
- var me=peer=new Peer(PEER_OPTS);
- if(RELAYS.length){R=relay=XPR.join(RELAYS,code,function(c){if(relay!==R)return;spare=c;if(!direct||Date.now()-t0>3000)relayNow();else setTimeout(relayNow,3000-(Date.now()-t0))})}
- me.on('open',function(){if(me!==peer)return;var c=me.connect(PREFIX+code,{reliable:true,serialization:'json'});
-  c.on('open',function(){if(me!==peer)return;if(!conn&&relay===R&&R){relay=null;R.stop()}use(c)})});
- me.on('error',function(e){if(me!==peer||conn&&conn.open&&!conn.relay)return;direct=false;if(e.type==='peer-unavailable')missing=true;
-  if(!R&&!conn)fail(missing?'找不到這個配對碼，請看大螢幕再試一次':'連不上遊戲伺服器，換個網路再試試');else relayNow();
-  if(missing&&!conn)setTimeout(function(){if(me===peer&&!conn)fail('找不到這個配對碼，請看大螢幕再試一次')},5000)});
-}
+document.addEventListener('visibilitychange',function(){if(!document.hidden&&joined){lock();if(Date.now()-heard>2500)redo()}});
+addEventListener('online',redo);try{navigator.connection.addEventListener('change',redo)}catch(e){} // Wi-Fi、行動網路切換
+/* ---- 連線：直接連線和轉送同時開著，哪條通就走哪條，斷一條不影響 ---- */
+var on=false,heard=0,since=0,E=Date.now(),q=0,relay=null,peer=null,dc=null,dT=0,dWait=4000,HE=0,lastId=0,lastV=0,missing=false;
+function net(ok){$('net').className='chip'+(ok?'':' bad');var t=ok?(good()?'直接連線':'轉送連線'):'重新連線…',e=$('net').lastChild;if(e.textContent!==t)e.textContent=t}
+function good(){return !!(dc&&dc.open&&Date.now()-dc.h<2000)}
+function connect(){off();on=true;missing=false;since=Date.now();heard=0;if(RELAYS.length)relay=XPR.join(RELAYS,code,rx);direct();flush()}
+function off(){on=false;undirect();if(relay){relay.stop();relay=null}}
+function redo(){if(!on)return;if(relay)relay.links.forEach(function(L){L.kick(true)});dWait=4000;undirect();direct()}
+function undirect(){clearTimeout(dT);var p=peer;peer=dc=null;if(p)try{p.destroy()}catch(e){}}
+function again(me){if(me!==peer||!on)return;undirect();dT=setTimeout(direct,dWait);dWait=Math.min(30000,dWait*2)}
+function direct(){if(!on)return;clearTimeout(dT);var me=peer=new Peer(PEER_OPTS);
+ dT=setTimeout(function(){if(me===peer&&!good())again(me)},12000);
+ me.on('open',function(){if(me!==peer)return;var c=me.connect(PREFIX+code,{reliable:true,serialization:'json'});c.h=0;
+  c.on('open',function(){if(me!==peer)return;dc=c;c.o=Date.now();flush()});c.on('data',function(m){if(c===dc){c.h=Date.now();rx(m,c)}});c.on('close',function(){again(me)});c.on('error',function(){again(me)})});
+ me.on('error',function(e){if(e.type==='peer-unavailable')missing=true;if(me===peer&&!good())again(me)})}
+function giveup(t){off();joined=false;show('join');$('join').classList.remove('auto');$('go').disabled=false;tip(t)}
+function rx(m,path){if(!m||typeof m!=='object'||!on)return;
+ if(m.t==='full'){if(!joined)giveup('已經滿 '+(m.max|0)+' 人了，等下一場再加入');return}
+ if(m.t==='vib'){if(m.vid>lastV){lastV=m.vid;got(m)}return}
+ if(m.t!=='live')return;heard=Date.now();
+ if(m.h!==HE){HE=m.h;lastId=0;lastV=0}
+ if(!joined||num!==m.n)start({n:m.n});if(m.id>lastId){lastId=m.id;got({t:'style',s:m.s});if(m.r)got({t:'rank',r:m.r[0],label:m.r[1]});else if(m.v)got({t:'view',icon:m.v[0],text:m.v[1]})}}
+setInterval(function(){if(!on)return;var t=Date.now();
+ if(!joined){if(t-since>(missing?7000:15000))giveup(missing?'找不到這個配對碼，請看大螢幕再試一次':relay&&relay.up()?'大螢幕沒回應，請把大螢幕重新整理，再掃一次':'連不上遊戲伺服器，換個網路再試試');return}
+ if(document.hidden){heard=Math.max(heard,t-3000);return}
+ net(t-heard<3500);
+ if(dc&&t-Math.max(dc.h,dc.o||0)>3500)again(peer);
+ if(relay)relay.links.forEach(function(L){if(L.up&&t-Math.max(L.h,L.t0)>5000)L.kick()});
+ if(t-heard>120000)giveup('斷線太久了，請再掃一次 QR code')},500);
 function got(m){if(!m||typeof m!=='object')return;
  if(m.t==='you')start(m);
- else if(m.t==='full'){joined=false;show('join');conn=null;fail('已經滿 '+(m.max|0)+' 人了，等下一場再加入')}
  else if(m.t==='style'){style=/^(buttons|dpad)$/.test(m.s)?m.s:'motion';S.b=0;draw()}
  else if(m.t==='view'){view={icon:String(m.icon),text:String(m.text)};mood=m.icon==='happy'?'happy':'';$('sub').textContent='';draw()}
  else if(m.t==='vib'){navigator.vibrate&&navigator.vibrate(Math.min(2000,m.ms|0))}
@@ -282,9 +279,13 @@ function at(e){var x=document.elementFromPoint(e.clientX,e.clientY);x=x&&x.close
 var ctl=document.querySelector('.ctl');ctl.addEventListener('pointerdown',function(e){e.preventDefault();if(e.target.releasePointerCapture)try{e.target.releasePointerCapture(e.pointerId)}catch(x){}pts[e.pointerId]=at(e);btn()});
 addEventListener('pointermove',function(e){if(e.pointerId in pts){pts[e.pointerId]=at(e);btn()}});['pointerup','pointercancel'].forEach(function(n){addEventListener(n,function(e){if(e.pointerId in pts){delete pts[e.pointerId];btn()}})});
 document.addEventListener('contextmenu',function(e){e.preventDefault()});document.addEventListener('gesturestart',function(e){e.preventDefault()});
-function flush(){if(!conn||!conn.open||!joined)return;
- var m={t:'s',x:S.x,y:S.y,p:S.p,c:S.c,b:S.b};if(S.g.length&&style==='motion')m.g=S.g;var j=JSON.stringify(m),t=Date.now();
- if(j===lastSent&&t-lastT<900||conn.relay&&t-lastT<90&&S.b===lastB&&!S.g.length)return;lastSent=j;lastB=S.b;lastT=t;S.g=[];try{conn.send(m)}catch(e){}}
+function flush(){if(!on)return;
+ var t=Date.now(),key=[S.x,S.y,S.p,S.c,S.b].join(),now=S.b!==lastB||S.g.length&&style==='motion',ok=good();
+ if(key===lastSent&&!now&&t-lastT<(joined?800:400))return;if(!now&&t-lastT<(ok?50:150))return;
+ lastSent=key;lastB=S.b;lastT=t;var m={t:'s',k:KEY,e:E,q:++q,x:S.x,y:S.y,p:S.p,c:S.c,b:S.b};if(S.g.length&&style==='motion')m.g=S.g;S.g=[];
+ if(dc&&dc.open)try{dc.send(m)}catch(e){}
+ if(!relay)return;var best=null,lost=t-heard>1500;relay.links.forEach(function(L){if(L.up&&(!best||L.h>best.h+400))best=L});
+ relay.links.forEach(function(L){if(L.up&&(t-L.tx>800||!ok&&(L===best||now||lost)))L.send(m)})}
 setInterval(function(){
  if(!motionOK)S.p=Math.round(S.p*.9);$('ring').style.setProperty('--p',S.p/100);
  flush();
